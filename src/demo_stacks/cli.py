@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from demo_stacks import bench, dataset, s3tables, semantic
 from demo_stacks import databricks as dbx
-from demo_stacks import dataset, s3tables, semantic
 from demo_stacks.render import databricks, duckdb, semolina, snowflake
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from types import ModuleType
+
+    from semolina.engines.base import Engine
 
 GENERATED = semantic.REPO_ROOT / "generated"
+CHAT_UI = semantic.REPO_ROOT / "chat" / "dist"
 
 # Where each warehouse's tables live in the committed renders. `demo-stacks ddl`
 # renders for any other location.
@@ -23,6 +28,9 @@ DEFAULT_SCHEMAS = {
     "snowflake": "SNOWFLAKE_SAMPLE_DATA.TPCH_SF10",
     "databricks": dbx.schema("s_layer_demo", 10),
 }
+
+# demo_stacks.chat.DEFAULT_MODEL, repeated so `--help` works without the chat extra.
+_CHAT_MODEL = "anthropic:claude-sonnet-5-5"
 
 _SQL_RENDERERS: dict[str, Callable[..., str]] = {
     "duckdb": duckdb.render,
@@ -130,11 +138,123 @@ def cmd_dbx_load(args: argparse.Namespace) -> int:
     return 0
 
 
+def load_models(defs: semantic.Definitions | None = None) -> ModuleType:
+    """Import the generated semolina models, ``generated/semolina/<dataset>_models.py``."""
+    name = f"{(defs or semantic.load()).dataset}_models"
+    spec = importlib.util.spec_from_file_location(name, GENERATED / "semolina" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def cmd_dbx_query(args: argparse.Namespace) -> int:
+    if args.semolina:
+        query = dbx.semolina_sample(load_models(semantic.load(args.definitions)))
+        with (
+            dbx.semolina_engine(args.http_path, args.catalog, args.scale_factor),
+            query.execute() as result,
+        ):
+            for row in result.fetchall_rows():
+                print("\t".join(str(v) for v in row.values()))
+        return 0
     with dbx.connect(args.http_path) as cursor:
         cursor.execute(args.sql or dbx.sample_query(args.catalog, args.scale_factor))
         for row in cursor.fetchall():
             print("\t".join(str(v) for v in row))
+    return 0
+
+
+def bench_engine(args: argparse.Namespace) -> Engine:
+    """
+    The registered engine ``bench`` times: a DuckDB file, or a Databricks warehouse.
+
+    With ``--s3-tables-arn`` the DuckDB file holds stack 1's views, which read through
+    the attached table bucket, so the engine attaches it before anything is timed.
+    """
+    import semolina
+
+    if args.http_path:
+        return dbx.bench_engine(args.http_path, args.catalog, args.scale_factor)
+    from adbc_poolhouse import DuckDBConfig
+
+    cfg = DuckDBConfig(database=str(args.database), read_only=True, pool_size=1)
+    engine = semolina.create_engine(cfg, register=True)
+    if args.s3_tables_arn:
+        try:
+            with engine.connect() as conn:
+                cur = conn.cursor()
+                try:
+                    for stmt in s3tables.setup_sql(args.s3_tables_arn, region=args.region):
+                        cur.execute(stmt)
+                finally:
+                    cur.close()
+        except BaseException:
+            engine.__exit__(None, None, None)
+            raise
+    return engine
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    import json
+
+    models = load_models(semantic.load(args.definitions))
+    queries = tuple(q for q in bench.QUERIES if not args.query or q.name in args.query)
+    with bench_engine(args) as engine:
+        results = bench.run(
+            engine,
+            models,
+            queries=queries,
+            repeats=args.repeats,
+            warmup=args.warmup,
+            progress=lambda line: print(line, file=sys.stderr),
+        )
+    for line in bench.table(results):
+        print(line)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps([r.summary() for r in results], indent=2) + "\n")
+        print(f"wrote {args.out}", file=sys.stderr)
+    return 0
+
+
+def cmd_s3_bench(args: argparse.Namespace) -> int:
+    from demo_stacks import remote
+
+    return remote.s3_bench(
+        args.scale_factor, repeats=args.repeats, instance_type=args.instance_type
+    )
+
+
+def cmd_chat(args: argparse.Namespace) -> int:
+    from contextlib import AsyncExitStack
+
+    import anyio
+    import uvicorn
+
+    from demo_stacks import chat
+
+    static_dir = CHAT_UI if CHAT_UI.is_dir() else None
+    if static_dir is None:
+        print(f"{CHAT_UI} is not built; serving the API only (run `just chat-dev` for the UI)")
+
+    async def serve() -> None:
+        async with AsyncExitStack() as stack:
+            validator = None
+            if args.validate:
+                from s_layer_flint_charts import FlintSidecar
+
+                validator = await stack.enter_async_context(FlintSidecar())
+            app = chat.create_app(
+                args.database,
+                definitions=semantic.load(args.definitions),
+                model=args.model,
+                validator=validator,
+                static_dir=static_dir,
+            )
+            await uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port)).serve()
+
+    anyio.run(serve)
     return 0
 
 
@@ -192,10 +312,75 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--http-path", required=True)
     p.add_argument("--catalog", required=True)
     p.add_argument("--scale-factor", "--sf", type=float, required=True)
-    p.add_argument("--sql", help="query to run instead of the sample metric view query")
+    how = p.add_mutually_exclusive_group()
+    how.add_argument("--sql", help="query to run instead of the sample metric view query")
+    how.add_argument(
+        "--semolina", action="store_true", help="run the sample through the semolina models"
+    )
     p.set_defaults(func=cmd_dbx_query)
 
+    p = sub.add_parser(
+        "bench", help="time direct SQL, semolina Arrow and semolina JSON on a stack's engine"
+    )
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument("--database", type=Path, help="DuckDB file from `load`")
+    where.add_argument("--http-path", help="Databricks warehouse, e.g. the RT one")
+    p.add_argument(
+        "--s3-tables-arn", help="with --database: attach this table bucket first (stack 1)"
+    )
+    p.add_argument("--region", help="with --s3-tables-arn: AWS region of the table bucket")
+    p.add_argument("--catalog", help="with --http-path: the catalog holding tpch_sf<N>")
+    p.add_argument("--scale-factor", "--sf", type=float, help="with --http-path: schema tpch_sf<N>")
+    p.add_argument(
+        "--query",
+        action="append",
+        choices=[q.name for q in bench.QUERIES],
+        help="only this benchmark query (repeatable)",
+    )
+    p.add_argument("--repeats", type=int, default=10, help="timed runs per query and path")
+    p.add_argument("--warmup", type=int, default=1, help="untimed runs first")
+    p.add_argument("--out", type=Path, help="also write the summaries here as JSON")
+    p.set_defaults(func=cmd_bench)
+
+    p = sub.add_parser(
+        "s3-bench",
+        help="benchmark stack 1 on a runner: launch, follow its log, fetch results, clean up",
+    )
+    p.add_argument("--scale-factor", "--sf", type=float, required=True)
+    p.add_argument("--repeats", type=int, default=10, help="timed runs per query and path")
+    p.add_argument("--instance-type", default="r7i.2xlarge")
+    p.set_defaults(func=cmd_s3_bench)
+
+    p = sub.add_parser("chat", help="chat with an agent that charts the local DuckDB views")
+    p.add_argument("--database", type=Path, required=True, help="DuckDB file from `load`")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument(
+        "--model", help=f"Pydantic AI model name (default: $DEMO_CHAT_MODEL or {_CHAT_MODEL})"
+    )
+    p.add_argument(
+        "--validate", action="store_true", help="also check each chart with Flint (needs npx)"
+    )
+    p.set_defaults(func=cmd_chat)
+
     args = parser.parse_args(argv)
+    if (
+        getattr(args, "func", None) is cmd_bench
+        and args.http_path
+        and (not args.catalog or args.scale_factor is None)
+    ):
+        parser.error("bench --http-path needs --catalog and --scale-factor")
+    if getattr(args, "func", None) is cmd_bench and args.s3_tables_arn and args.http_path:
+        parser.error("bench --s3-tables-arn goes with --database, not --http-path")
+    if getattr(args, "func", None) is cmd_s3_bench and args.repeats < 1:
+        parser.error("s3-bench needs --repeats of at least 1")
+    if getattr(args, "func", None) is cmd_s3_bench and (
+        args.scale_factor < 1 or not args.scale_factor.is_integer()
+    ):
+        # The runner's variables reject these, and then so would its destroy.
+        parser.error("s3-bench needs a whole --scale-factor of at least 1")
+    if getattr(args, "func", None) is cmd_bench and (args.repeats < 1 or args.warmup < 0):
+        parser.error("bench needs --repeats of at least 1 and --warmup of at least 0")
     if getattr(args, "func", None) is cmd_load and not args.views_only and not args.parquet:
         parser.error("load needs --parquet unless --views-only is given")
     if getattr(args, "func", None) is cmd_dbx_load and not args.views_only and not args.staging:

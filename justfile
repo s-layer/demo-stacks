@@ -56,8 +56,15 @@ tf-validate:
         terraform -chdir="$root" validate; \
     done
 
+# Run every root's offline tests (<root>/tests/*.tftest.hcl, providers mocked; needs Terraform >= 1.7)
+tf-test:
+    for root in {{ tf_roots }}; do \
+        terraform -chdir="$root" init -backend=false -input=false >/dev/null; \
+        terraform -chdir="$root" test; \
+    done
+
 # Everything CI runs
-check: lint typecheck render-check test tf-validate
+check: lint typecheck render-check test tf-validate tf-test
 
 # --- shared layer ----------------------------------------------------------------
 
@@ -78,6 +85,29 @@ local sf="1" chunks="1":
 local-query sf="1":
     @uv run python -c "import duckdb, sys; con = duckdb.connect('data/tpch_sf{{ sf }}.duckdb'); con.execute('LOAD semantic_views'); print(con.sql(sys.argv[1]))" \
         "FROM semantic_view('tpch_sales', dimensions := ['customer_region', 'order_year'], metrics := ['net_revenue', 'profit']) ORDER BY ALL"
+
+# Chat with an agent that charts data/tpch_sf<sf>.duckdb (loads it first if missing; needs ANTHROPIC_API_KEY,
+# or DEMO_CHAT_MODEL for another provider). Serves the built UI on http://127.0.0.1:8000
+chat sf="1":
+    [ -f data/tpch_sf{{ sf }}.duckdb ] || just local {{ sf }}
+    cd chat && pnpm install && pnpm build
+    uv run --extra chat demo-stacks chat --database data/tpch_sf{{ sf }}.duckdb
+
+# As `chat`, with the UI from Vite's dev server on http://localhost:5173 (reloads on edits)
+chat-dev sf="1":
+    [ -f data/tpch_sf{{ sf }}.duckdb ] || just local {{ sf }}
+    cd chat && pnpm install
+    trap 'kill 0' EXIT; uv run --extra chat demo-stacks chat --database data/tpch_sf{{ sf }}.duckdb & (cd chat && pnpm dev)
+
+# Typecheck and build the chat UI, then drive it in a browser against a scripted model
+chat-test:
+    cd chat && pnpm install && pnpm build && pnpm test:browser
+
+# Time direct SQL, semolina Arrow and semolina JSON on data/tpch_sf<sf>.duckdb (loads it first if missing)
+bench-local sf="1" repeats="10":
+    [ -f data/tpch_sf{{ sf }}.duckdb ] || just local {{ sf }}
+    uv run demo-stacks bench --database data/tpch_sf{{ sf }}.duckdb --repeats {{ repeats }} \
+        --out results/bench/duckdb-local-sf{{ sf }}.json
 
 # --- stack 1: duckdb-semantic-views on S3 Tables --------------------------------
 # These create real AWS resources and use your current AWS credentials.
@@ -125,6 +155,10 @@ s3-load sf="10" chunks="1" instance_type="r7i.2xlarge":
 s3-run command instance_type="r7i.2xlarge":
     just _s3-run "run-$(date -u +%Y%m%d-%H%M%S)" \
         "$(jq -cn --arg c {{ quote(command) }} --arg t {{ quote(instance_type) }} '{job: "shell", command: $c, instance_type: $t}')"
+
+# Benchmark tpch_sf<sf> on a runner: launch, follow its log, fetch results to results/remote/, clean up
+s3-bench sf="10" repeats="10" instance_type="r7i.2xlarge":
+    uv run demo-stacks s3-bench --sf {{ sf }} --repeats {{ repeats }} --instance-type {{ quote(instance_type) }}
 
 # Show the current runner's state: instance status, then its log once uploaded
 s3-runner-status:
@@ -209,3 +243,14 @@ dbx-query http_path sf="1" sql="":
     uv run demo-stacks dbx-query --sf {{ sf }} --http-path {{ quote(http_path) }} \
         --catalog "$(terraform -chdir={{ dbx_stack }}/data output -raw catalog)" \
         {{ if sql == "" { "" } else { "--sql " + quote(sql) } }}
+
+# Run the sample query through the semolina models on the warehouse at `http_path`
+dbx-semolina http_path sf="1":
+    uv run demo-stacks dbx-query --semolina --sf {{ sf }} --http-path {{ quote(http_path) }} \
+        --catalog "$(terraform -chdir={{ dbx_stack }}/data output -raw catalog)"
+
+# Time direct SQL, semolina Arrow and semolina JSON on the warehouse at `http_path`, result cache off
+dbx-bench http_path sf="1" repeats="10":
+    uv run demo-stacks bench --sf {{ sf }} --http-path {{ quote(http_path) }} --repeats {{ repeats }} \
+        --catalog "$(terraform -chdir={{ dbx_stack }}/data output -raw catalog)" \
+        --out results/bench/databricks-sf{{ sf }}.json
