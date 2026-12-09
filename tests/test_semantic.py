@@ -164,7 +164,10 @@ def test_duplicate_view_names_are_rejected() -> None:
 
 def test_load_reads_yaml(tmp_path: Path) -> None:
     path = tmp_path / "defs.yaml"
-    path.write_text(yaml.safe_dump({"dataset": "d", "views": [BASE]}))
+    # FloatInt in the yaml stubs: see render/databricks.py.
+    path.write_text(
+        yaml.safe_dump({"dataset": "d", "views": [BASE]})  # pyright: ignore[reportUnknownMemberType]
+    )
     assert semantic.load(path).view("v").root.alias == "o"
 
 

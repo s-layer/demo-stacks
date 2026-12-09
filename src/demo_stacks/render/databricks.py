@@ -40,7 +40,12 @@ def render(view: SemanticView, *, schema: str | None = None, replace: bool = Tru
             created there too.
         replace: Emit ``CREATE OR REPLACE``.
     """
-    body = yaml.safe_dump(definition(view, schema=schema), sort_keys=False, width=1000)
+    # types-pyyaml 6.0.12.20261206 types `width` with `_typeshed.FloatInt`, which
+    # basedpyright 1.40.2's bundled typeshed doesn't have yet. Once it does, the
+    # ignore is unnecessary and reportUnnecessaryTypeIgnoreComment flags it.
+    body = yaml.safe_dump(  # pyright: ignore[reportUnknownMemberType]
+        definition(view, schema=schema), sort_keys=False, width=1000
+    )
     verb = "CREATE OR REPLACE VIEW" if replace else "CREATE VIEW"
     return f"{verb} {qualify(view.name, schema)}\nWITH METRICS\nLANGUAGE YAML\nAS $$\n{body}$$;\n"
 
