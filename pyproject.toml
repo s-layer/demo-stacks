@@ -6,9 +6,13 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-    # semantic_views is built per DuckDB release; 2.0.0 has a community build and is
-    # the one semolina's duckdb extra pins.
-    "duckdb==2.0.0",
+    # semantic_views is built per DuckDB release, so semolina's duckdb extra pins the
+    # exact DuckDB it has a community build for. A range here lets that pin decide:
+    # a semolina bump that moves it moves this lock too. An exact pin of our own
+    # would block that bump (it can't resolve) and nothing would ever move DuckDB.
+    # So install from the lock (`uv sync`): without it, DuckDB floats to the newest
+    # 2.x, which may not have a semantic_views build yet.
+    "duckdb>=2.0.0,<3",
     "pydantic>=2.7",
     "pyyaml>=6",
 ]
