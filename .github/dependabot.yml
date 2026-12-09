@@ -19,8 +19,9 @@ updates:
         patterns:
           - "*"
     ignore:
-      # duckdb is pinned to a release the semantic_views community extension has a
-      # build for; a bump without a matching extension build breaks every test.
+      # semolina's duckdb extra pins the DuckDB release the semantic_views community
+      # extension has a build for, and that pin decides this lock's duckdb (see
+      # pyproject.toml). DuckDB moves when Dependabot bumps semolina.
       - dependency-name: "duckdb"
 
   - package-ecosystem: "terraform"
